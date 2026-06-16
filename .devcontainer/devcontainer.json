@@ -1,0 +1,6 @@
+{
+    "name": "dev-container-base",
+    "build": {
+        "dockerfile": "Dockerfile"
+    }
+}
