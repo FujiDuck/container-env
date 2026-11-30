@@ -1,0 +1,12 @@
+# IDE settings
+.idea/
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Python bytecode and local virtual environment
+__pycache__/
+*.py[cod]
+.venv/
