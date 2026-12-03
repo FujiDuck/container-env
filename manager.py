@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 
+import csv
+import io
 import getpass
 import re
 import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 
 IMAGE_NAME = "container-environment:1.1"
 DEV_USER = "dev"
+DEV_HOME = f"/home/{DEV_USER}"
+CODE_DIR = f"{DEV_HOME}/code"
 CONTAINER_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+")
 
 
@@ -21,6 +26,44 @@ def run_docker(*args, input_text=None, check=True, capture_output=False):
         check=check,
         capture_output=capture_output,
     )
+
+
+def prompt_project_directory():
+    while True:
+        value = input("Mount host project directory [Enter to skip]: ").strip()
+        if not value:
+            return None
+
+        try:
+            directory = Path(value).expanduser().resolve()
+            if not directory.name:
+                print(f"Choose a project folder inside {directory}.", file=sys.stderr)
+                continue
+            if not directory.exists():
+                print(f"Directory does not exist: {directory}")
+                confirmation = input(
+                    f"Create it and mount it to ~/code/{directory.name}? [y/N]: "
+                ).strip().lower()
+                if confirmation not in {"y", "yes"}:
+                    continue
+                directory.mkdir(parents=True, exist_ok=True)
+
+            if directory.is_dir():
+                return directory
+            print(f"Not a directory: {directory}", file=sys.stderr)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Could not use directory {value}: {error}", file=sys.stderr)
+
+
+def project_mount_options(directory):
+    if directory is None:
+        return []
+
+    # Docker parses --mount as CSV, including paths containing commas or quotes.
+    mount = io.StringIO()
+    target = f"{CODE_DIR}/{directory.name}"
+    csv.writer(mount).writerow(("type=bind", f"source={directory}", f"target={target}"))
+    return ["--mount", mount.getvalue().rstrip("\r\n")]
 
 
 def add_container():
@@ -38,6 +81,7 @@ def add_container():
         print(f"Container {container_name} already exists. Choose a different name.", file=sys.stderr)
         return 1
 
+    project_directory = prompt_project_directory()
     print(f"Container login user: {DEV_USER}")
     dev_password = getpass.getpass("Password: ")
     password_confirm = getpass.getpass("Confirm password: ")
@@ -57,6 +101,7 @@ def add_container():
         f"dev.user={DEV_USER}",
         "--user",
         "root",
+        *project_mount_options(project_directory),
         IMAGE_NAME,
         "sleep",
         "infinity",
@@ -64,33 +109,35 @@ def add_container():
     ).stdout.strip()
 
     with container_session(container_id, container_name, needs_start=True):
-        configure_user(container_id, dev_password)
+        configure_user(container_id, dev_password, code_is_mounted=project_directory is not None)
         del dev_password, password_confirm
         return open_shell(container_id, container_name, DEV_USER)
 
 
-def configure_user(container_id, password):
+def configure_user(container_id, password, *, code_is_mounted):
+    home_options = ["--create-home", "--skel", "/etc/skel"]
+    if code_is_mounted:
+        home_options = ["--no-create-home"]
     run_docker(
         "exec",
         container_id,
         "useradd",
-        "--create-home",
-        "--skel",
-        "/etc/skel",
+        *home_options,
+        "--home-dir",
+        DEV_HOME,
         "--shell",
         "/bin/bash",
         DEV_USER,
     )
     run_docker("exec", container_id, "usermod", "--append", "--groups", "sudo", DEV_USER)
-    run_docker("exec", container_id, "mkdir", "-p", f"/home/{DEV_USER}/code")
-    run_docker(
-        "exec",
-        container_id,
-        "chown",
-        "-R",
-        f"{DEV_USER}:{DEV_USER}",
-        f"/home/{DEV_USER}",
-    )
+    owner = f"{DEV_USER}:{DEV_USER}"
+    if code_is_mounted:
+        # The bind mount creates the home directory before useradd can populate it.
+        run_docker("exec", container_id, "chown", owner, DEV_HOME)
+        run_docker("exec", "--user", DEV_USER, container_id, "cp", "-R", "/etc/skel/.", DEV_HOME)
+    else:
+        run_docker("exec", container_id, "mkdir", "-p", CODE_DIR)
+    run_docker("exec", container_id, "chown", owner, CODE_DIR)
     run_docker(
         "exec",
         "-i",
