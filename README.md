@@ -18,7 +18,7 @@ python3 manager.py
 
 Windows 可在 PowerShell 中运行 `py manager.py`。
 
-首次使用时，选择 `2. Create a container`，输入项目容器名（例如 `my-project`），按提示填写或跳过宿主机项目目录，再设置并确认密码。脚本会在镜像不存在时自动构建，已存在时直接复用。新容器统一使用 `dev` 登录。设置完成后，按提示再次输入刚设置的密码即可进入。
+首次使用时，选择 `2. Create a container`，输入项目容器名（例如 `my-project`），按提示填写或跳过宿主机项目目录，再设置并确认密码。接下来可以输入 LLMOXY API Key，也可以直接回车跳过。创建时输入密码和 Key 都会显示星号。脚本会在镜像不存在时自动构建，已存在时直接复用。新容器统一使用 `dev` 登录。设置完成后，按提示再次输入刚设置的密码即可进入。
 
 容器名至少两个字符，以字母或数字开头，其余字符可以是字母、数字、`.`、`_` 或 `-`。同名容器即使已经停止，也不能重复创建。
 
@@ -31,6 +31,17 @@ Windows 可在 PowerShell 中运行 `py manager.py`。
 - 项目目录会挂载到 `~/code` 下的同名子目录。例如，宿主机目录 `~/project/JdBuyer` 挂载后可在容器内通过 `cd ~/code/JdBuyer` 访问。挂载可读写，容器里的修改和删除会同步反映到宿主机。重新进入容器时会沿用创建时的挂载。
 - 在原生 Linux 上，`dev` 能否写入取决于宿主机目录的权限。脚本会保留宿主机文件原有的所有权。
 - 已有容器如需添加挂载，请先复制原有的项目文件，再创建新容器并选择宿主机目录。
+
+## 使用 LLMOXY 网关
+
+创建容器时输入的 Key 会以明文保存在容器内的 `/home/dev/.llmoxy.env`，文件权限为 `600`。交互式 Bash 会自动加载 `API_KEY`。停止并重新进入同一个容器后仍然有效；删除容器后，新建时需要重新输入。
+
+输入 Key 时，脚本也会把仓库的配置模板复制到新容器：
+
+- `agent_config/codex/config.toml` → `/home/dev/.codex/config.toml`
+- `agent_config/opencode/opencode.json` → `/home/dev/.config/opencode/opencode.json`
+
+两个配置文件都只引用 `API_KEY`，不保存密钥本身。直接回车跳过 Key 时不会复制模板，已有容器也不会被修改。此功能无需重建镜像。
 
 ## 菜单说明
 

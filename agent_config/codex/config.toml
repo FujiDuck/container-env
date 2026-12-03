@@ -1,0 +1,8 @@
+model = "gpt-6.2-sol"
+model_provider = "llmoxy"
+
+[model_providers.llmoxy]
+name = "LLMoxy"
+base_url = "https://llmoxy.com/v1"
+wire_api = "responses"
+env_key = "API_KEY"

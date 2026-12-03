@@ -2,8 +2,9 @@
 
 import csv
 import io
-import getpass
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,17 +16,81 @@ IMAGE_NAME = "container-environment:1.1"
 DEV_USER = "dev"
 DEV_HOME = f"/home/{DEV_USER}"
 CODE_DIR = f"{DEV_HOME}/code"
+AGENT_CONFIG_DIR = Path(__file__).resolve().parent / "agent_config"
+AGENT_CONFIGS = (
+    ("Codex", "codex/config.toml", f"{DEV_HOME}/.codex/config.toml"),
+    ("OpenCode", "opencode/opencode.json", f"{DEV_HOME}/.config/opencode/opencode.json"),
+)
 CONTAINER_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+")
 
 
 def run_docker(*args, input_text=None, check=True, capture_output=False):
     return subprocess.run(
         ["docker", *args],
-        input=input_text,
-        text=True,
+        input=input_text.encode("utf-8") if input_text is not None else None,
+        text=input_text is None,
         check=check,
         capture_output=capture_output,
     )
+
+
+@contextmanager
+def secret_keystrokes():
+    if not sys.stdin.isatty():
+        raise EOFError
+
+    if os.name == "nt":
+        import msvcrt
+
+        yield msvcrt.getwch
+        return
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        yield lambda: sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, settings)
+
+
+def prompt_secret(prompt):
+    characters = []
+    escape = ""
+    with secret_keystrokes() as read_key:
+        print(prompt, end="", file=sys.stderr, flush=True)
+        try:
+            while True:
+                key = read_key()
+                if key == "\x03":
+                    raise KeyboardInterrupt
+                if key in {"", "\x04", "\x1a"}:
+                    raise EOFError
+                if key in {"\r", "\n"}:
+                    return "".join(characters)
+                if os.name == "nt" and key in {"\x00", "\xe0"}:
+                    read_key()  # Windows sends an extra code for extended keys.
+                    continue
+                if key == "\x1b":
+                    escape = key
+                    continue
+                if escape:
+                    if escape == "\x1b" and key in {"[", "O"}:
+                        escape += key
+                    elif escape == "\x1b" or "@" <= key <= "~":
+                        escape = ""
+                    continue
+                if key in {"\b", "\x7f"} and characters:
+                    characters.pop()
+                    print("\b \b", end="", file=sys.stderr, flush=True)
+                elif key.isprintable():
+                    characters.append(key)
+                    print("*", end="", file=sys.stderr, flush=True)
+        finally:
+            print(file=sys.stderr)
 
 
 def prompt_project_directory():
@@ -83,11 +148,17 @@ def add_container():
 
     project_directory = prompt_project_directory()
     print(f"Container login user: {DEV_USER}")
-    dev_password = getpass.getpass("Password: ")
-    password_confirm = getpass.getpass("Confirm password: ")
-    if dev_password != password_confirm:
+    dev_password = prompt_secret("Password: ")
+    if dev_password != prompt_secret("Confirm password: "):
         print("Passwords do not match.", file=sys.stderr)
         return 1
+    api_key = prompt_secret("API key [Enter to skip]: ").strip()
+    if api_key:
+        for _, source, _ in AGENT_CONFIGS:
+            template = AGENT_CONFIG_DIR / source
+            if not template.is_file():
+                print(f"Missing agent configuration template: {template}", file=sys.stderr)
+                return 1
 
     if image_id() is None:
         print(f"Image {IMAGE_NAME} does not exist. Building it...")
@@ -110,7 +181,10 @@ def add_container():
 
     with container_session(container_id, container_name, needs_start=True):
         configure_user(container_id, dev_password, code_is_mounted=project_directory is not None)
-        del dev_password, password_confirm
+        configure_shell(container_id, api_key)
+        if api_key:
+            install_agent_configs(container_id)
+        del dev_password, api_key
         return open_shell(container_id, container_name, DEV_USER)
 
 
@@ -145,6 +219,31 @@ def configure_user(container_id, password, *, code_is_mounted):
         "chpasswd",
         input_text=f"{DEV_USER}:{password}\n",
     )
+
+
+def configure_shell(container_id, api_key):
+    bashrc = '\nexport PATH="/usr/local/node/bin:$PATH"\n'
+    script = ""
+    if api_key:
+        export_line = f"export API_KEY={shlex.quote(api_key)}"
+        script = (
+            "umask 077\n"
+            f"printf '%s\\n' {shlex.quote(export_line)} > \"$HOME/.llmoxy.env\"\n"
+            'chmod 600 "$HOME/.llmoxy.env"\n'
+        )
+        bashrc += '[ -r "$HOME/.llmoxy.env" ] && . "$HOME/.llmoxy.env"\n'
+
+    script += f"printf '%s' {shlex.quote(bashrc)} >> \"$HOME/.bashrc\"\n"
+    run_docker("exec", "-i", "--user", DEV_USER, container_id, "bash", "-es", input_text=script)
+
+
+def install_agent_configs(container_id):
+    for agent, source, target in AGENT_CONFIGS:
+        directory = target.rsplit("/", 1)[0]
+        run_docker("exec", "--user", DEV_USER, container_id, "mkdir", "-p", directory)
+        run_docker("cp", str(AGENT_CONFIG_DIR / source), f"{container_id}:{target}", capture_output=True)
+        run_docker("exec", container_id, "chown", f"{DEV_USER}:{DEV_USER}", target)
+        print(f"Copied {agent} config.")
 
 
 def rebuild_image():
