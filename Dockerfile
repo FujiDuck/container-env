@@ -35,6 +35,7 @@ RUN set -eu; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash-completion \
+        bubblewrap \
         build-essential \
         cmake \
         file \
@@ -76,12 +77,23 @@ RUN set -eu; \
     tar -xJf "/tmp/${node_archive}" --strip-components=1 -C /usr/local/node; \
     rm "/tmp/${node_archive}"
 
-# RUN：通过 npm 安装 OpenCode 和 Codex CLI 的最新稳定版，然后清理 npm 缓存。
+# RUN：通过 npm 安装开发 CLI，然后清理 npm 缓存。
 RUN set -eu; \
-    npm install --global --no-fund --no-audit @opencode/cli@latest @openai/codex@latest; \
+    npm install --global --no-fund --no-audit \
+        @opencode/cli@latest \
+        @openai/codex@latest \
+        @colbymchenry/codegraph@1.6.7 \
+        @upstash/context7-mcp@4.9.2; \
     npm cache clean --force
 
-# RUN：在 root 的系统骨架目录中写入 Bash/Yazi 配置。
+# RUN：登录 Shell 重新设置 PATH 后，恢复 Node.js 和全局 npm 命令的路径。
+RUN printf '%s\n' \
+        'case ":$PATH:" in' \
+        '    *:/usr/local/node/bin:*) ;;' \
+        '    *) export PATH="/usr/local/node/bin:$PATH" ;;' \
+        'esac' > /etc/profile.d/node-path.sh
+
+# RUN：在系统骨架目录中写入 Bash/Yazi 配置。
 RUN set -eu; \
     mkdir -p /etc/skel/.config/yazi; \
     printf '%s\n' \

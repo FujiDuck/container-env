@@ -8,7 +8,7 @@ import sys
 from contextlib import contextmanager
 
 
-IMAGE_NAME = "container-enviroment:1.0"
+IMAGE_NAME = "container-environment:1.1"
 DEV_USER = "dev"
 CONTAINER_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+")
 
@@ -45,7 +45,7 @@ def add_container():
         print("Passwords do not match.", file=sys.stderr)
         return 1
 
-    if not image_exists():
+    if image_id() is None:
         print(f"Image {IMAGE_NAME} does not exist. Building it...")
         rebuild_image()
 
@@ -100,11 +100,6 @@ def configure_user(container_id, password):
     )
 
 
-def image_exists():
-    result = run_docker("image", "inspect", IMAGE_NAME, check=False, capture_output=True)
-    return result.returncode == 0
-
-
 def rebuild_image():
     print(f"Building image {IMAGE_NAME}...")
     run_docker("build", "-t", IMAGE_NAME, ".")
@@ -113,13 +108,14 @@ def rebuild_image():
 def image_id():
     result = run_docker(
         "image",
-        "inspect",
+        "ls",
+        "--no-trunc",
         "--format",
-        "{{.Id}}",
+        "{{.ID}}",
         IMAGE_NAME,
         capture_output=True,
     )
-    return result.stdout.strip()
+    return result.stdout.strip() or None
 
 
 def containers_for_image(image):
@@ -148,7 +144,7 @@ def rebuild_image_option():
         return 0
 
     old_image = image_id()
-    old_containers = containers_for_image(old_image)
+    old_containers = containers_for_image(old_image) if old_image else []
 
     if old_containers:
         print(f"Rebuilding {IMAGE_NAME} will delete these containers based on the old image:")
@@ -163,7 +159,7 @@ def rebuild_image_option():
     for container_id, name in old_containers:
         print(f"Removing old container {name}...")
         run_docker("rm", "-f", container_id)
-    print("Image rebuilt and old-image containers removed.")
+    print(f"Image {IMAGE_NAME} built successfully.")
     return 0
 
 

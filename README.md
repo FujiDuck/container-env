@@ -1,6 +1,6 @@
 # docker-enviroment
 
-一个基于 Ubuntu 24.04 的 Docker 开发环境。多个项目可共享镜像 `container-enviroment:1.0`，每个项目使用一个独立命名的容器。镜像包含 Git、Python、Node.js、C/C++ 构建工具、Yazi、OpenCode 和 Codex CLI。
+一个基于 Ubuntu 24.04 的 Docker 开发环境。多个项目可共享镜像 `container-environment:1.1`，每个项目使用一个独立命名的容器。镜像包含 Git、Python、Node.js、C/C++ 构建工具、Yazi、OpenCode 和 Codex CLI。
 
 ## 运行条件
 
@@ -29,7 +29,7 @@ Windows 可在 PowerShell 中运行 `py manager.py`。
 | `1` | Enter a container | 选择容器并输入密码登录。容器已停止时会自动启动。 |
 | `2` | Create a container | 按项目名创建容器，设置 `dev` 用户密码并进入。 |
 | `3` | Delete a container | 选择容器，输入完整容器名确认删除。仍在运行的容器会被停止并删除。 |
-| `4` | Rebuild image | 重新构建 `container-enviroment:1.0`。如果列出了旧容器，需要再次确认；只有构建成功后才会删除这些容器。首次没有镜像时，请使用选项 `2`。 |
+| `4` | Rebuild image | 构建 `container-environment:1.1`。镜像不存在时，确认后直接构建。如果列出了旧容器，需要再次确认，构建成功后才会删除这些容器。 |
 | `5` | Quit | 退出脚本，不执行 Docker 操作。 |
 
 在容器内输入 `exit` 可退出。由本次脚本启动的容器会停止但保留；进入前就已运行的容器不会被自动停止。脚本一次处理一个菜单操作，下次操作时重新运行即可。
