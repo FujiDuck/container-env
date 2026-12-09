@@ -12,15 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-IMAGE_NAME = "container-environment:1.1"
-DEV_USER = "dev"
-DEV_HOME = f"/home/{DEV_USER}"
+IMAGE_NAME = "container-environment:1.2"
+DEV_HOME = "/root"
 CODE_DIR = f"{DEV_HOME}/code"
-AGENT_CONFIG_DIR = Path(__file__).resolve().parent / "agent_config"
-AGENT_CONFIGS = (
-    ("Codex", "codex/config.toml", f"{DEV_HOME}/.codex/config.toml"),
-    ("OpenCode", "opencode/opencode.json", f"{DEV_HOME}/.config/opencode/opencode.json"),
-)
+VNC_DISPLAY = ":1"
+VNC_PORT = "5901"
+VNC_PASSWORD_FILE = f"{DEV_HOME}/.config/tigervnc/passwd"
 CONTAINER_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+")
 
 
@@ -147,18 +144,14 @@ def add_container():
         return 1
 
     project_directory = prompt_project_directory()
-    print(f"Container login user: {DEV_USER}")
-    dev_password = prompt_secret("Password: ")
-    if dev_password != prompt_secret("Confirm password: "):
+    root_password = prompt_secret("Root/VNC password: ")
+    if not root_password:
+        print("Password cannot be empty.", file=sys.stderr)
+        return 1
+    if root_password != prompt_secret("Confirm password: "):
         print("Passwords do not match.", file=sys.stderr)
         return 1
     api_key = prompt_secret("API key [Enter to skip]: ").strip()
-    if api_key:
-        for _, source, _ in AGENT_CONFIGS:
-            template = AGENT_CONFIG_DIR / source
-            if not template.is_file():
-                print(f"Missing agent configuration template: {template}", file=sys.stderr)
-                return 1
 
     if image_id() is None:
         print(f"Image {IMAGE_NAME} does not exist. Building it...")
@@ -168,11 +161,9 @@ def add_container():
         "create",
         "--name",
         container_name,
-        "--label",
-        f"dev.user={DEV_USER}",
-        "--user",
-        "root",
         *project_mount_options(project_directory),
+        "--publish",
+        f"127.0.0.1::{VNC_PORT}",
         IMAGE_NAME,
         "sleep",
         "infinity",
@@ -180,70 +171,63 @@ def add_container():
     ).stdout.strip()
 
     with container_session(container_id, container_name, needs_start=True):
-        configure_user(container_id, dev_password, code_is_mounted=project_directory is not None)
-        configure_shell(container_id, api_key)
+        configure_root_password(container_id, root_password)
+        configure_vnc_password(container_id, root_password)
         if api_key:
-            install_agent_configs(container_id)
-        del dev_password, api_key
-        return open_shell(container_id, container_name, DEV_USER)
+            configure_agents(container_id, api_key)
+        start_vnc(container_id)
+        del root_password, api_key
+        return open_shell(container_id, container_name)
 
 
-def configure_user(container_id, password, *, code_is_mounted):
-    home_options = ["--create-home", "--skel", "/etc/skel"]
-    if code_is_mounted:
-        home_options = ["--no-create-home"]
-    run_docker(
-        "exec",
-        container_id,
-        "useradd",
-        *home_options,
-        "--home-dir",
-        DEV_HOME,
-        "--shell",
-        "/bin/bash",
-        DEV_USER,
+def configure_agents(container_id, api_key):
+    export_line = f"export API_KEY={shlex.quote(api_key)}"
+    script = (
+        "umask 077\n"
+        f"printf '%s\\n' {shlex.quote(export_line)} > \"$HOME/.llmoxy.env\"\n"
+        'chmod 600 "$HOME/.llmoxy.env"\n'
+        'templates=/usr/local/share/agent-config\n'
+        'install -D -m 600 "$templates/codex/config.toml" "$HOME/.codex/config.toml"\n'
+        'install -D -m 600 "$templates/opencode/opencode.json" "$HOME/.config/opencode/opencode.json"\n'
     )
-    run_docker("exec", container_id, "usermod", "--append", "--groups", "sudo", DEV_USER)
-    owner = f"{DEV_USER}:{DEV_USER}"
-    if code_is_mounted:
-        # The bind mount creates the home directory before useradd can populate it.
-        run_docker("exec", container_id, "chown", owner, DEV_HOME)
-        run_docker("exec", "--user", DEV_USER, container_id, "cp", "-R", "/etc/skel/.", DEV_HOME)
-    else:
-        run_docker("exec", container_id, "mkdir", "-p", CODE_DIR)
-    run_docker("exec", container_id, "chown", owner, CODE_DIR)
+    run_docker("exec", "-i", "--user", "root", container_id, "bash", "-es", input_text=script)
+    print("Copied Codex config.")
+    print("Copied OpenCode config.")
+
+
+def configure_root_password(container_id, password):
     run_docker(
-        "exec",
-        "-i",
-        container_id,
-        "chpasswd",
-        input_text=f"{DEV_USER}:{password}\n",
+        "exec", "-i", "--user", "root", container_id, "chpasswd",
+        input_text=f"root:{password}\n",
     )
 
 
-def configure_shell(container_id, api_key):
-    bashrc = '\nexport PATH="/usr/local/node/bin:$PATH"\n'
-    script = ""
-    if api_key:
-        export_line = f"export API_KEY={shlex.quote(api_key)}"
-        script = (
-            "umask 077\n"
-            f"printf '%s\\n' {shlex.quote(export_line)} > \"$HOME/.llmoxy.env\"\n"
-            'chmod 600 "$HOME/.llmoxy.env"\n'
-        )
-        bashrc += '[ -r "$HOME/.llmoxy.env" ] && . "$HOME/.llmoxy.env"\n'
-
-    script += f"printf '%s' {shlex.quote(bashrc)} >> \"$HOME/.bashrc\"\n"
-    run_docker("exec", "-i", "--user", DEV_USER, container_id, "bash", "-es", input_text=script)
+def configure_vnc_password(container_id, password):
+    run_docker(
+        "exec", "-i", "--user", "root", container_id, "sh", "-ec",
+        'file=$1; umask 077; mkdir -p "$(dirname "$file")"; '
+        'temp=$(mktemp "${file}.XXXXXX"); trap \'rm -f "$temp"\' EXIT; '
+        'tigervncpasswd -f > "$temp"; test -s "$temp"; mv -f "$temp" "$file"',
+        "sh", VNC_PASSWORD_FILE, input_text=f"{password}\n",
+    )
 
 
-def install_agent_configs(container_id):
-    for agent, source, target in AGENT_CONFIGS:
-        directory = target.rsplit("/", 1)[0]
-        run_docker("exec", "--user", DEV_USER, container_id, "mkdir", "-p", directory)
-        run_docker("cp", str(AGENT_CONFIG_DIR / source), f"{container_id}:{target}", capture_output=True)
-        run_docker("exec", container_id, "chown", f"{DEV_USER}:{DEV_USER}", target)
-        print(f"Copied {agent} config.")
+def start_vnc(container_id):
+    port = run_docker(
+        "port", container_id, f"{VNC_PORT}/tcp", check=False, capture_output=True,
+    )
+    address = next((line for line in port.stdout.splitlines() if line.startswith("127.0.0.1:")), None)
+    if address is None:
+        return
+
+    run_docker(
+        "exec", "--user", "root", "--workdir", "/tmp", container_id,
+        "tigervncserver", VNC_DISPLAY, "-useold",
+        "-PasswordFile", VNC_PASSWORD_FILE,
+        "-localhost", "no", "-SecurityTypes", "VncAuth", "-nolisten", "tcp",
+        "--", "xfce",
+    )
+    print(f"VNC ready at vnc://{address} (DISPLAY={VNC_DISPLAY}).")
 
 
 def rebuild_image():
@@ -327,45 +311,6 @@ def list_containers():
     return containers
 
 
-def find_container_user(container_name):
-    labels = run_docker(
-        "inspect",
-        "--format",
-        "{{index .Config.Labels \"dev.user\"}}",
-        container_name,
-        capture_output=True,
-    ).stdout.strip()
-    if labels:
-        return labels
-
-    passwd = run_docker(
-        "exec",
-        container_name,
-        "getent",
-        "passwd",
-        check=False,
-        capture_output=True,
-    )
-    users = []
-    for line in passwd.stdout.splitlines():
-        fields = line.split(":")
-        if len(fields) >= 7 and fields[2].isdigit() and int(fields[2]) >= 1000:
-            users.append(fields[0])
-    if len(users) == 1:
-        return users[0]
-    if not users:
-        return None
-
-    print("Select a user:")
-    for index, username in enumerate(users, start=1):
-        print(f"  {index}. {username}")
-    selection = input("User number: ").strip()
-    if not selection.isdigit() or not 1 <= int(selection) <= len(users):
-        print("Invalid user selection.", file=sys.stderr)
-        return None
-    return users[int(selection) - 1]
-
-
 @contextmanager
 def container_session(container_id, container_name, *, needs_start):
     try:
@@ -396,24 +341,19 @@ def enter_container(container_id, container_name):
     ).stdout.strip()
 
     with container_session(container_id, container_name, needs_start=status != "true"):
-        dev_user = find_container_user(container_id)
-        if not dev_user:
-            print(f"Could not determine a user in {container_name}.", file=sys.stderr)
-            return 1
-        return open_shell(container_id, container_name, dev_user)
+        start_vnc(container_id)
+        return open_shell(container_id, container_name)
 
 
-def open_shell(container_id, container_name, dev_user):
-    print(f"Entering {container_name} as {dev_user}. The container will ask for the password.")
+def open_shell(container_id, container_name):
+    print(f"Entering {container_name} as root.")
     return run_docker(
         "exec",
         "-it",
         "--user",
-        "nobody",
+        "root",
         container_id,
-        "su",
-        "-",
-        dev_user,
+        "bash",
         check=False,
     ).returncode
 
