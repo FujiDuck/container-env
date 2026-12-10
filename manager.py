@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import os
 import re
 import shlex
@@ -13,10 +14,13 @@ from pathlib import Path
 
 
 IMAGE_NAME = "container-environment:1.2"
+PROJECT_ROOT = Path(__file__).resolve().parent
 DEV_HOME = "/root"
 CODE_DIR = f"{DEV_HOME}/code"
 VNC_DISPLAY = ":1"
 VNC_PORT = "5901"
+VNC_GEOMETRY = "2560x1440"
+XAUTHORITY_FILE = f"{DEV_HOME}/.Xauthority"
 VNC_PASSWORD_FILE = f"{DEV_HOME}/.config/tigervnc/passwd"
 CONTAINER_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+")
 
@@ -170,14 +174,24 @@ def add_container():
         capture_output=True,
     ).stdout.strip()
 
-    with container_session(container_id, container_name, needs_start=True):
-        configure_root_password(container_id, root_password)
-        configure_vnc_password(container_id, root_password)
-        if api_key:
-            configure_agents(container_id, api_key)
-        start_vnc(container_id)
-        del root_password, api_key
-        return open_shell(container_id, container_name)
+    initialized = False
+    try:
+        with container_session(container_id, container_name, needs_start=True):
+            configure_root_password(container_id, root_password)
+            configure_vnc_password(container_id, root_password)
+            if api_key:
+                configure_agents(container_id, api_key)
+            start_vnc(container_id)
+            initialized = True
+            del root_password, api_key
+            return open_shell(container_id, container_name)
+    except BaseException:
+        if not initialized:
+            print(f"Removing incomplete container {container_name}...", file=sys.stderr)
+            cleanup = run_docker("rm", "-f", container_id, check=False, capture_output=True)
+            if cleanup.returncode != 0 and cleanup.stderr:
+                print(cleanup.stderr.strip(), file=sys.stderr)
+        raise
 
 
 def configure_agents(container_id, api_key):
@@ -212,6 +226,52 @@ def configure_vnc_password(container_id, password):
     )
 
 
+def detect_host_geometry():
+    try:
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["system_profiler", "SPDisplaysDataType", "-json"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            displays = [
+                display
+                for controller in json.loads(result.stdout).get("SPDisplaysDataType", [])
+                for display in controller.get("spdisplays_ndrvs", [])
+            ]
+            displays.sort(key=lambda display: display.get("spdisplays_main") != "spdisplays_yes")
+            resolutions = [
+                display.get("spdisplays_ui_resolution") or display.get("spdisplays_resolution", "")
+                for display in displays
+            ]
+        elif sys.platform.startswith("linux"):
+            result = subprocess.run(
+                ["xrandr", "--current"], capture_output=True, text=True, check=False, timeout=5,
+            )
+            resolutions = [line for line in result.stdout.splitlines() if "*" in line]
+        elif os.name == "nt":
+            command = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$screen = [System.Windows.Forms.Screen]::PrimaryScreen; "
+                "Write-Output ($screen.Bounds.Width.ToString() + 'x' + $screen.Bounds.Height.ToString())"
+            )
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            resolutions = [result.stdout]
+        else:
+            return VNC_GEOMETRY
+
+        for resolution in resolutions:
+            match = re.search(r"(\d{3,5})\s*x\s*(\d{3,5})", resolution)
+            if match and int(match.group(1)) >= 640 and int(match.group(2)) >= 480:
+                return f"{match.group(1)}x{match.group(2)}"
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+
+    return VNC_GEOMETRY
+
+
 def start_vnc(container_id):
     port = run_docker(
         "port", container_id, f"{VNC_PORT}/tcp", check=False, capture_output=True,
@@ -220,19 +280,27 @@ def start_vnc(container_id):
     if address is None:
         return
 
+    geometry = detect_host_geometry()
+    run_docker(
+        "exec", "--user", "root", container_id, "sh", "-ec",
+        'file=$1; if [ ! -e "$file" ]; then install -m 600 /dev/null "$file"; fi',
+        "sh", XAUTHORITY_FILE,
+    )
     run_docker(
         "exec", "--user", "root", "--workdir", "/tmp", container_id,
         "tigervncserver", VNC_DISPLAY, "-useold",
+        "-geometry", geometry,
         "-PasswordFile", VNC_PASSWORD_FILE,
         "-localhost", "no", "-SecurityTypes", "VncAuth", "-nolisten", "tcp",
         "--", "xfce",
+        capture_output=True,
     )
-    print(f"VNC ready at vnc://{address} (DISPLAY={VNC_DISPLAY}).")
+    print(f"VNC ready at vnc://{address} (DISPLAY={VNC_DISPLAY}, geometry={geometry}).")
 
 
 def rebuild_image():
     print(f"Building image {IMAGE_NAME}...")
-    run_docker("build", "-t", IMAGE_NAME, ".")
+    run_docker("build", "-t", IMAGE_NAME, str(PROJECT_ROOT))
 
 
 def image_id():
@@ -390,6 +458,13 @@ def delete_container(container_id, name):
 def main():
     if shutil.which("docker") is None:
         print("Docker was not found in PATH.", file=sys.stderr)
+        return 1
+    try:
+        run_docker("info", capture_output=True)
+    except subprocess.CalledProcessError as error:
+        print("Docker is not available. Start Docker Desktop or the Docker daemon.", file=sys.stderr)
+        if error.stderr:
+            print(error.stderr.strip(), file=sys.stderr)
         return 1
 
     print("1. Enter a container")

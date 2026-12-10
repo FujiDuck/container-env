@@ -1,15 +1,16 @@
-# FROM：以 Ubuntu 26.04 LTS 作为基础镜像。
+# 基础镜像
 FROM ubuntu:26.04
 
-# ENV：设置构建和容器运行时都可用的环境变量。
-# pip 用清华镜像。
+# 全局构建和运行环境
+# pip 安装使用清华镜像。
 ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ENV TZ=Asia/Shanghai
-# 把 Node.js 的命令目录加入 PATH，方便直接运行 node、npm 和两个 CLI。
+# 将 Node.js 及其全局 npm 命令加入 PATH。
 ENV PATH=/usr/local/node/bin:$PATH
 
-# RUN：切换 Ubuntu APT 源，并单独安装下载 Yazi 密钥所需的 curl。
-# 保留仓库路径和 Ubuntu 版本，APT 仍会验证仓库签名。
+# Ubuntu APT 源初始化
+# 先临时使用 HTTP 镜像安装证书和 curl，再切换回 HTTPS。
+# 仓库路径和 Ubuntu 版本保持不变，APT 仍会验证仓库签名。
 RUN set -eu; \
     sed -i -E 's#https?://(archive|security|ports)\.ubuntu\.com/#http://mirrors.ustc.edu.cn/#g' \
         /etc/apt/sources.list.d/ubuntu.sources; \
@@ -19,7 +20,8 @@ RUN set -eu; \
         /etc/apt/sources.list.d/ubuntu.sources; \
     rm -rf /var/lib/apt/lists/*
 
-# RUN：下载并配置 Yazi 官方 APT 软件源。
+# Yazi APT 软件源
+# 这一层只添加 Yazi 的签名密钥和软件源，不安装软件包。
 RUN set -eu; \
     curl --fail --silent --show-error --location https://yazi-rs.github.io/builds/yazi-keyring.gpg \
         --output /usr/share/keyrings/yazi-keyring.gpg; \
@@ -27,19 +29,25 @@ RUN set -eu; \
         'deb [signed-by=/usr/share/keyrings/yazi-keyring.gpg] https://yazi-rs.github.io/builds/ stable main' \
         > /etc/apt/sources.list.d/yazi.list
 
-# RUN：安装开发工具、Yazi、TigerVNC 和 XFCE。
+# 系统开发工具、图形桌面和运行库
 RUN set -eu; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        bash-completion bubblewrap build-essential cmake dbus-x11 file fonts-noto-cjk gdb git htop jq \
-        libdbus-1-3 libegl1 libfontconfig1 libatomic1 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 \
-        libxkbcommon-x11-0 ninja-build openssh-client pkg-config python3-dev python3 python3-pip python3-venv \
-        python3-setuptools python3-wheel ripgrep sudo tigervnc-standalone-server tigervnc-tools \
-        tree tzdata unzip vim wget xfce4 xfce4-terminal xubuntu-community-wallpapers \
-        xubuntu-wallpapers yazi zip xz-utils; \
+        bash-completion bubblewrap \
+        build-essential cmake ninja-build pkg-config \
+        gdb git openssh-client ripgrep \
+        python3 python3-dev python3-pip python3-setuptools python3-venv python3-wheel \
+        dbus-x11 libdbus-1-3 libegl1 libfontconfig1 libatomic1 \
+        libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0 \
+        fonts-noto-cjk \
+        tigervnc-standalone-server tigervnc-tools xfce4 xfce4-terminal ghostty \
+        xubuntu-community-wallpapers xubuntu-wallpapers \
+        yazi \
+        file htop jq sudo tree tzdata unzip vim wget zip xz-utils; \
     rm -rf /var/lib/apt/lists/*
 
-# RUN：从 Node.js 官方发布索引选择最新 LTS 版本并安装。
+# Node.js LTS
+# 从 Node.js 官方发布索引选择最新 LTS 版本，并按 CPU 架构安装。
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -56,7 +64,8 @@ RUN set -eu; \
     tar -xJf "/tmp/${node_archive}" --strip-components=1 -C /usr/local/node; \
     rm "/tmp/${node_archive}"
 
-# RUN：配置 npm 全局镜像源，安装开发 CLI 并清理缓存。
+# Node.js 全局工具
+# 使用 npm 国内镜像安装开发工具和 Agent CLI，然后清理缓存。
 RUN set -eu; \
     npm config set registry https://registry.npmmirror.com --location=global; \
     chmod 644 "$(npm config get globalconfig)"; \
@@ -64,13 +73,14 @@ RUN set -eu; \
         @opencode/cli@latest @openai/codex@latest @colbymchenry/codegraph@1.6.7 @upstash/context7-mcp@4.9.2; \
     npm cache clean --force
 
-# RUN：登录 Shell 重新设置 PATH 后，恢复 Node.js 和全局 npm 命令的路径。
+# 登录 Shell 的 Node.js PATH
 RUN printf '%s\n' \
         'case ":$PATH:" in' '    *:/usr/local/node/bin:*) ;;' \
         '    *) export PATH="/usr/local/node/bin:$PATH" ;;' \
         'esac' > /etc/profile.d/node-path.sh
 
-# RUN：为 root 配置 Bash、Yazi 和 VNC。
+# root 的 Shell、Yazi 和图形环境默认配置
+# .llmoxy.env 由 manager.py 在创建容器时生成，这里只在存在时加载。
 RUN set -eu; \
     install -d -m 700 /root/.config/tigervnc /root/.config/yazi; \
     printf '%s\n' \
@@ -85,10 +95,12 @@ RUN set -eu; \
     printf '\n%s\n' 'export DISPLAY=:1' \
         'if [ -r "$HOME/.llmoxy.env" ]; then . "$HOME/.llmoxy.env"; fi' >> /root/.bashrc
 
+# Agent 配置模板
 COPY agent_config/codex/config.toml /usr/local/share/agent-config/codex/config.toml
 COPY agent_config/opencode/opencode.json /usr/local/share/agent-config/opencode/opencode.json
 
-# 容器以 root 运行，预建项目目录。
+# 容器默认运行配置
+# 容器以 root 运行，并预先创建项目目录。
 RUN install -d /root/code
 
 USER root
